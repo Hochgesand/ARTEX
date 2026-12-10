@@ -20,6 +20,7 @@ import (
 // The routes requireAuth serves without a session. They must be exactly the
 // routes tagged perm.Public.
 var wantPublicRoutes = []string{
+	"GET /api/auth/chatgpt/callback",
 	"GET /api/auth/status",
 	"POST /api/auth/init",
 	"POST /api/auth/login",

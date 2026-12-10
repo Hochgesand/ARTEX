@@ -29,6 +29,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useQueryState } from "@/hooks/use-query-state";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { apiFetch, errorMessage } from "@/lib/api-fetch";
 import {
   OPENAI_COMPATIBLE_BASE_PLACEHOLDER,
   OPENAI_COMPATIBLE_PRESET,
@@ -1208,6 +1209,22 @@ export default function LLMPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={async () => {
+              try {
+                const response = await apiFetch("/llm/chatgpt/start", { method: "POST" });
+                if (!response.ok) throw new Error(await errorMessage(response, "ChatGPT sign-in failed"));
+                const { url } = (await response.json()) as { url: string };
+                window.location.assign(url);
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : "ChatGPT sign-in failed");
+              }
+            }}
+          >
+            {t("Continue with ChatGPT")}
+          </Button>
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
             <ZapIcon /> {t("Pool settings")}
             {poolOn && (

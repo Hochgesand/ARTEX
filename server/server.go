@@ -71,8 +71,10 @@ type Server struct {
 	sharedBrowserOn          bool
 	sharedBrowserLockTimeout time.Duration
 
-	setupMu    sync.Mutex
-	setupToken string // one-time token POST /api/auth/init requires; empty when none is active
+	setupMu        sync.Mutex
+	chatGPTMu      sync.Mutex
+	chatGPTPending *chatGPTAuthorization
+	setupToken     string // one-time token POST /api/auth/init requires; empty when none is active
 	// pwdVersion is auth.password_version, a counter. Zero means no password
 	// change is stored yet, and any valid token is accepted. pwdState is
 	// pwdUnreadable when that counter could not be read; every session is
@@ -472,6 +474,9 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	if p.APIKey == chatGPTPlanProfileKey {
+		cfg.ChatGPTToken = s
+	}
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -660,6 +665,9 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	if p.APIKey == chatGPTPlanProfileKey {
+		cfg.ChatGPTToken = s
+	}
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -1098,6 +1106,8 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
+	s.handle(mux, "POST /api/llm/chatgpt/start", perm.Authenticated, s.startChatGPTAuthorization)
+	s.handle(mux, "GET /api/auth/chatgpt/callback", perm.Public, s.finishChatGPTAuthorization)
 
 	// interception rule management
 	s.handle(mux, "GET /api/intercept/rules", perm.Authenticated, s.interceptListRules)
@@ -1843,6 +1853,9 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 			return
 		}
+	}
+	if cfg.APIKey == chatGPTPlanProfileKey {
+		cfg.ChatGPTToken = s
 	}
 	// The test sends a real request to the base URL and proxy the form names and
 	// returns the reply or the error text. Same guard as POST /api/llm/models:

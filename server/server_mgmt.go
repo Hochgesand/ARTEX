@@ -2923,6 +2923,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	rawBaseURL := strings.TrimSpace(req.BaseURL)
 	baseURL := strings.TrimRight(rawBaseURL, "/")
+	if apiKey == chatGPTPlanProfileKey {
+		if strings.TrimSpace(req.Provider) != "openai-responses" || baseURL != chatGPTResource || req.Proxy != "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "ChatGPT plan credentials require the public Responses endpoint"})
+			return
+		}
+		token, err := s.BearerToken(r.Context())
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "ChatGPT plan needs reconnection"})
+			return
+		}
+		apiKey = token
+	}
 	defaultOllama := provider == "ollama" && rawBaseURL == ""
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers

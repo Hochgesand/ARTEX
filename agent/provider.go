@@ -41,7 +41,11 @@ type Config struct {
 	Format  llm.Format
 	BaseURL string
 	APIKey  string
-	Model   string
+	// ChatGPTToken supplies a refreshed user token for a ChatGPT plan profile.
+	ChatGPTToken interface {
+		BearerToken(context.Context) (string, error)
+	}
+	Model string
 	// Proxy routes all LLM requests through the given proxy URL (http/https/socks5,
 	// optionally with user:pass@ credentials). Empty means direct — it does NOT
 	// fall back to the standard *_PROXY environment variables.
@@ -463,6 +467,14 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	if c.ChatGPTToken != nil {
+		if wireFormat != llm.FormatOpenAIResponses || baseURL != "https://api.openai.com/v1" || c.Proxy != "" || !c.Stream {
+			return nil, errors.New("ChatGPT plan requires streaming Responses at the public OpenAI endpoint")
+		}
+		qt := client.Transport.(quotaAwareTransport)
+		qt.base = chatGPTPlanTransport{base: qt.base, tokens: c.ChatGPTToken}
+		client.Transport = qt
 	}
 	lc := llm.Config{
 		Format:     wireFormat,
