@@ -164,6 +164,8 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// frontierSummaryFn overrides DB frontier loading in unit tests.
+	frontierSummaryFn func(int64) (*db.CoverageFrontierReport, error)
 	// workBase is the data directory the run directories live in, the base of the
 	// file tools (defaultTools). ingest_bbot opens its file through the run's working
 	// directory below it; empty = the tool refuses every path.
@@ -512,7 +514,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	return t.graphOverviewDataFor(context.Background(), true)
 }
 
-func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
+// overviewTaskFields returns the graph_overview fields that describe the task
+// rather than a window of its graph: the goal nodes, the hints, the task and its
+// goal, and the task credentials. graphOverviewDataFor starts from them and the
+// worker intent projection renders them next to its own frame, so both worker
+// launch contexts carry the same operator text.
+func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 	out := map[string]any{}
 	// goals summary folded in so the planner needn't call list_goals each round.
 	goals, _ := t.ts.PlanningGoalsContext(ctx, 100)
@@ -528,12 +535,6 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": text})
 	}
 	out["goals"] = gsum
-	if ready, err := t.ts.CountReadyIntents(); err == nil {
-		out["frontier_ready"] = ready
-	}
-	if planning {
-		t.planningFocusOverview(ctx, out)
-	}
 	// hints: strategic hints attached to the graph by the human/main agent via
 	// add_hint; folded in so the planner reads them every round when generating
 	// intents (otherwise they'd be write-only).
@@ -551,6 +552,39 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 		hsum = append(hsum, hint)
 	}
 	out["hints"] = hsum
+	// the original task (root) so the planner always has it, not just the
+	// decomposed goals.
+	if description, goal, err := t.ts.Root(); err == nil {
+		task := map[string]any{}
+		if d := strings.TrimSpace(description); d != "" {
+			task["description"] = d
+		}
+		if g := strings.TrimSpace(goal); g != "" {
+			task["goal"] = g
+		}
+		if len(task) > 0 {
+			out["task"] = task
+		}
+	}
+	// Task credentials (#3): test accounts for this target, user-declared (e.g. a
+	// program alias) plus accounts recorded by earlier runs. Surfaced every round so
+	// authenticated testing reuses them instead of re-registering, and so accounts
+	// this run registers get saved back (see save_task_credential).
+	if creds := t.taskCredentialOverview(); creds != nil {
+		out["task_credentials"] = creds
+		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	}
+	return out
+}
+
+func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
+	out := t.overviewTaskFields(ctx)
+	if ready, err := t.ts.CountReadyIntents(); err == nil {
+		out["frontier_ready"] = ready
+	}
+	if planning {
+		t.planningFocusOverview(ctx, out)
+	}
 	// lineage from the exploration edges: an intent's parents (what it
 	// derived_from — possibly several facts combined) and its yields (the
 	// facts/findings it produced). factFrom maps a fact → the intent that
@@ -725,20 +759,6 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 			out["cold_digests_more"] = more // ids of truncated older digests; expand with expand_digest(id)
 		}
 	}
-	// the original task (root) so the planner always has it, not just the
-	// decomposed goals.
-	if description, goal, err := t.ts.Root(); err == nil {
-		task := map[string]any{}
-		if d := strings.TrimSpace(description); d != "" {
-			task["description"] = d
-		}
-		if g := strings.TrimSpace(goal); g != "" {
-			task["goal"] = g
-		}
-		if len(task) > 0 {
-			out["task"] = task
-		}
-	}
 	// Direct source tasks are a live, read-only blackboard view. Keep their
 	// summaries in a separate field so their intents never enter this task's
 	// frontier or get mistaken for locally claimable work.
@@ -802,16 +822,8 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 			}
 		}
 	}
-	// Task credentials (#3): test accounts for this target — user-declared (e.g. a
-	// program alias) plus accounts recorded by earlier runs. Surfaced every round so
-	// authenticated testing reuses them instead of re-registering, and so accounts
-	// this run registers get saved back (see save_task_credential).
 	if leases := t.statefulLeaseOverview(); len(leases) > 0 {
 		out["mutation_leases"] = leases
-	}
-	if creds := t.taskCredentialOverview(); creds != nil {
-		out["task_credentials"] = creds
-		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
 	}
 	return out
 }
@@ -1332,6 +1344,7 @@ func compactFact(n *db.Node) map[string]any {
 		m["summary"] = string([]rune(s)[:factSummaryMax]) + "…"
 		m["summary_truncated"] = true
 	}
+	attachCompactFactScope(m, n)
 	return m
 }
 
@@ -1750,6 +1763,13 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					}
 				}
 				if allMet {
+					blocker, ferr := t.coverageFrontierBlocker()
+					if ferr != nil {
+						return actool.Errorf(fmt.Sprintf("goal %d marked met, but coverage frontier check failed (%v); task stays open", goal, ferr)), nil
+					}
+					if blocker != "" {
+						return actool.Text(fmt.Sprintf("goal %d marked met; task stays open because %s", goal, blocker)), nil
+					}
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goal)
 					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met — the task is automatically judged complete", goal)), nil
@@ -1784,6 +1804,13 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 			}
 			if open > 0 {
 				return actool.Errorf(fmt.Sprintf("goal_met refused: %d of %d goals of this task are still open; the task stays open. Prove each one with prove_goal(goal_id, evidence_id, reason): the task completes automatically when its last goal is marked met.", open, len(goals))), nil
+			}
+			blocker, ferr := t.coverageFrontierBlocker()
+			if ferr != nil {
+				return actool.Errorf("goal_met refused (fail-closed): coverage frontier check failed (" + ferr.Error() + "); the task stays open"), nil
+			}
+			if blocker != "" {
+				return actool.Errorf("goal_met refused: " + blocker), nil
 			}
 			t.GoalMet = true
 			t.Reason = a.Reason
@@ -1951,18 +1978,19 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 // must NOT be stuffed into the asset graph via upsert_asset.
 // factItem is one fact of a record_fact batch/single call.
 type factItem struct {
-	Outcome          string            `json:"outcome"`
-	Checkpoint       string            `json:"checkpoint"`
-	RevisitCondition string            `json:"revisit_condition"`
-	TestDimension    string            `json:"test_dimension"`
-	Summary          string            `json:"summary"`
-	Detail           string            `json:"detail"`
-	Evidence         string            `json:"evidence"`   // one line of key evidence (command + key output lines) supporting the conclusion, for later verification
-	Confidence       string            `json:"confidence"` // observed (seen directly) | inferred (inferred from phenomena)
-	Source           string            `json:"source"`     // where the content came from, one of factSources; empty = inference
-	IntentID         json.RawMessage   `json:"intent_id"`
-	AssetIDs         []json.RawMessage `json:"asset_ids"`
-	TestedAssetIDs   []json.RawMessage `json:"tested_asset_ids"`
+	Outcome          string                `json:"outcome"`
+	Checkpoint       string                `json:"checkpoint"`
+	RevisitCondition string                `json:"revisit_condition"`
+	TestDimension    string                `json:"test_dimension"`
+	ObservationScope *FactObservationScope `json:"observation_scope,omitempty"`
+	Summary          string                `json:"summary"`
+	Detail           string                `json:"detail"`
+	Evidence         string                `json:"evidence"`   // one line of key evidence (command + key output lines) supporting the conclusion, for later verification
+	Confidence       string                `json:"confidence"` // observed (seen directly) | inferred (inferred from phenomena)
+	Source           string                `json:"source"`     // where the content came from, one of factSources; empty = inference
+	IntentID         json.RawMessage       `json:"intent_id"`
+	AssetIDs         []json.RawMessage     `json:"asset_ids"`
+	TestedAssetIDs   []json.RawMessage     `json:"tested_asset_ids"`
 }
 
 // Fact sources (#124, F4): where a fact's content came from, as declared by the
@@ -2160,10 +2188,17 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if it.Outcome != "" && it.Outcome != "verified" && it.Outcome != "negative" && it.Outcome != "blocked" && it.Outcome != "incomplete" {
 		return 0, fmt.Errorf("invalid fact outcome")
 	}
+	scope, err := normalizeFactObservationScope(it.ObservationScope)
+	if err != nil {
+		return 0, err
+	}
 	for key, value := range map[string]string{"outcome": it.Outcome, "checkpoint": it.Checkpoint, "revisit_condition": it.RevisitCondition, "test_dimension": it.TestDimension} {
 		if strings.TrimSpace(value) != "" {
 			payload[key] = value
 		}
+	}
+	if scope != nil {
+		payload["observation_scope"] = scope
 	}
 	if it.Detail != "" {
 		payload["detail"] = it.Detail
@@ -2215,7 +2250,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"  · confidence = observed (seen directly in output) | inferred (inferred from phenomena).\n"+
 		"  · source = where the content came from: target_response (content the target itself returned: page bodies, headers, error messages, banners, even when a tool fetched it) | tool_output (a tool's own result about the target: port states, scanner verdicts, status codes, timings) | third_party_intel (OSINT, CVE databases, public reports) | operator_input (given by the human operator) |       inference (your own reasoning; the default when omitted). Any other value is refused.\n"+
 		"  · **evidence is checked against this intent's recorded activity**: every evidence line must appear verbatim in the one tool output it quotes (a line under 12 characters must be a whole output line), and text you wrote into a tool's input does not count. Shell and other free-text tool output can relay a target's words and cannot prove a goal by themselves. For operator_input, quote the operator's message to this intent.\n"+
-		"  · **Negative conclusions** (not injectable / port closed / no entry found, etc.) state only \"observation + tentative reading\" — state what you actually saw; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen."+
+		"  · **Negative conclusions** (not injectable / port closed / no entry found / 403 denied, etc.) state only \"observation + tentative reading\" — state what you actually saw, set outcome=\"negative\", and fill observation_scope ({host, path, method, actor, status_code, untested_dimensions}) so a single-actor or single-method failure is never misread as closing untested identities or methods; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen."+
 		recordFactContractNote,
 		recordFactSchema(),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
