@@ -399,6 +399,8 @@ function ProfileSheet({
     createProfileSheetState(profileFormOf(null), ""),
   );
   const { form, keyHint } = state;
+  // Memory-only: credentials are never persisted to browser storage.
+  const draft = React.useRef<ProfileForm | null>(null);
   const {
     name,
     format,
@@ -431,14 +433,15 @@ function ProfileSheet({
   const testing = state.requests.test.pending;
   const saving = state.requests.save.pending;
   const loadingModels = state.requests.models.pending;
-  const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
-    dispatch({ type: "formFieldChanged", patch });
 
-  // Every time it opens, the form is re-filled from the passed-in profile (reset to defaults when creating). Closing and reopening
-  // the drawer is a clean start, leaving no leftovers from the previous profile.
+  // Editing reloads the saved profile; creating resumes the unfinished draft.
   React.useEffect(() => {
     if (!open) return;
-    dispatch({ type: "opened", form: profileFormOf(profile), keyHint: profile?.api_key_hint ?? "" });
+    dispatch({
+      type: "opened",
+      form: profile ? profileFormOf(profile) : (draft.current ?? profileFormOf(null)),
+      keyHint: profile?.api_key_hint ?? "",
+    });
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
@@ -575,6 +578,7 @@ function ProfileSheet({
         toast.success(
           profile?.is_default ? t("Saved; the active profile takes effect immediately, no restart needed") : t("Saved"),
         );
+      if (isNew) draft.current = null;
       onSaved(String(id));
       onOpenChange(false);
     } catch (e) {
@@ -605,7 +609,13 @@ function ProfileSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && isNew) draft.current = form;
+        onOpenChange(next);
+      }}
+    >
       <SheetContent
         side="right"
         className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
@@ -634,7 +644,7 @@ function ProfileSheet({
                 id="p-name"
                 placeholder={t("e.g. OpenAI production")}
                 value={name}
-                onChange={(e) => setField({ name: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { name: e.target.value } })}
               />
             </div>
             <div className="grid gap-2">
@@ -645,7 +655,10 @@ function ProfileSheet({
                   // The preset is not a wire format: it selects openai and is
                   // remembered only for the placeholder and the hint below.
                   const preset = v === OPENAI_COMPATIBLE_PRESET;
-                  setField({ compatPreset: preset, format: preset ? "openai" : (v as ProfileFormat) });
+                  dispatch({
+                    type: "formFieldChanged",
+                    patch: { compatPreset: preset, format: preset ? "openai" : (v as ProfileFormat) },
+                  });
                 }}
               >
                 <SelectTrigger>
@@ -671,7 +684,7 @@ function ProfileSheet({
                 className="font-mono"
                 placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
                 value={model}
-                onChange={(e) => setField({ model: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { model: e.target.value } })}
               />
               {/* modal: this Popover's content is portaled to <body>, outside the Sheet's scroll lock,
                   so without modal the list renders but cannot scroll. modal lets it hold the topmost scroll lock itself. */}
@@ -735,7 +748,7 @@ function ProfileSheet({
               className="font-mono"
               placeholder={basePlaceholder}
               value={baseUrl}
-              onChange={(e) => setField({ baseUrl: e.target.value })}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { baseUrl: e.target.value } })}
             />
             {compatPreset && (
               <p className="text-muted-foreground text-xs">
@@ -781,7 +794,7 @@ function ProfileSheet({
               className="font-mono"
               placeholder="socks5://user:pass@127.0.0.1:1080 · http://127.0.0.1:8080"
               value={proxy}
-              onChange={(e) => setField({ proxy: e.target.value })}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { proxy: e.target.value } })}
             />
             <p className="text-muted-foreground text-xs">
               {t(
@@ -794,7 +807,9 @@ function ProfileSheet({
             <Label htmlFor="p-session-header-mode">{t("Session routing header")}</Label>
             <Select
               value={sessionHeaderMode}
-              onValueChange={(v) => setField({ sessionHeaderMode: v as typeof sessionHeaderMode })}
+              onValueChange={(v) =>
+                dispatch({ type: "formFieldChanged", patch: { sessionHeaderMode: v as typeof sessionHeaderMode } })
+              }
             >
               <SelectTrigger id="p-session-header-mode">
                 <SelectValue />
@@ -816,7 +831,7 @@ function ProfileSheet({
                 className="font-mono"
                 placeholder={t("e.g. x-session-id")}
                 value={sessionHeaderKey}
-                onChange={(e) => setField({ sessionHeaderKey: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { sessionHeaderKey: e.target.value } })}
               />
             )}
           </div>
@@ -825,7 +840,9 @@ function ProfileSheet({
             <Label htmlFor="p-session-recovery-mode">{t("Expired session recovery")}</Label>
             <Select
               value={sessionRecoveryMode}
-              onValueChange={(v) => setField({ sessionRecoveryMode: v as typeof sessionRecoveryMode })}
+              onValueChange={(v) =>
+                dispatch({ type: "formFieldChanged", patch: { sessionRecoveryMode: v as typeof sessionRecoveryMode } })
+              }
             >
               <SelectTrigger id="p-session-recovery-mode">
                 <SelectValue />
@@ -844,7 +861,9 @@ function ProfileSheet({
             <Label htmlFor="p-prompt-cache-key-mode">{t("Prompt cache key")}</Label>
             <Select
               value={promptCacheKeyMode}
-              onValueChange={(v) => setField({ promptCacheKeyMode: v as typeof promptCacheKeyMode })}
+              onValueChange={(v) =>
+                dispatch({ type: "formFieldChanged", patch: { promptCacheKeyMode: v as typeof promptCacheKeyMode } })
+              }
             >
               <SelectTrigger id="p-prompt-cache-key-mode">
                 <SelectValue />
@@ -871,7 +890,7 @@ function ProfileSheet({
               className="font-mono"
               placeholder={t("e.g. my-app/1.0 (empty = default UA)")}
               value={userAgent}
-              onChange={(e) => setField({ userAgent: e.target.value })}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { userAgent: e.target.value } })}
             />
             <p className="text-muted-foreground text-xs">
               {rich(
@@ -901,7 +920,7 @@ function ProfileSheet({
               type="password"
               placeholder={keyPlaceholder}
               value={apiKey}
-              onChange={(e) => setField({ apiKey: e.target.value })}
+              onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
               // A masked field with no autocomplete hint looks like this site's
               // login password: password managers fill it and Save persists the
               // wrong secret over the stored key. new-password keeps them out.
@@ -915,11 +934,23 @@ function ProfileSheet({
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="grid gap-2">
               <Label htmlFor="p-rps">{t("Rate limit per second")}</Label>
-              <Input id="p-rps" type="number" min={0} value={rps} onChange={(e) => setField({ rps: e.target.value })} />
+              <Input
+                id="p-rps"
+                type="number"
+                min={0}
+                value={rps}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { rps: e.target.value } })}
+              />
             </div>
             <div className="grid gap-2">
               <Label htmlFor="p-rpm">{t("Rate limit per minute")}</Label>
-              <Input id="p-rpm" type="number" min={0} value={rpm} onChange={(e) => setField({ rpm: e.target.value })} />
+              <Input
+                id="p-rpm"
+                type="number"
+                min={0}
+                value={rpm}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { rpm: e.target.value } })}
+              />
             </div>
             <div className="grid gap-2">
               <Label htmlFor="p-cw">{t("Context window (K)")}</Label>
@@ -929,7 +960,7 @@ function ProfileSheet({
                 min={0}
                 max={1000}
                 value={cw}
-                onChange={(e) => setField({ cw: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { cw: e.target.value } })}
                 placeholder="200"
               />
             </div>
@@ -957,7 +988,9 @@ function ProfileSheet({
                   min={0}
                   step="any"
                   value={prices[key]}
-                  onChange={(e) => setField({ prices: { ...prices, [key]: e.target.value } })}
+                  onChange={(e) =>
+                    dispatch({ type: "formFieldChanged", patch: { prices: { ...prices, [key]: e.target.value } } })
+                  }
                 />
               </div>
             ))}
@@ -983,7 +1016,7 @@ function ProfileSheet({
                 type="number"
                 className="w-24 shrink-0"
                 value={priority}
-                onChange={(e) => setField({ priority: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { priority: e.target.value } })}
               />
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
@@ -997,7 +1030,7 @@ function ProfileSheet({
               </div>
               <Switch
                 checked={poolExclude}
-                onCheckedChange={(v) => setField({ poolExclude: v })}
+                onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { poolExclude: v } })}
                 aria-label={t("Excluded from pool")}
               />
             </div>
@@ -1012,7 +1045,7 @@ function ProfileSheet({
               </div>
               <Switch
                 checked={streaming}
-                onCheckedChange={(v) => setField({ streaming: v })}
+                onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { streaming: v } })}
                 aria-label={t("Streaming output")}
               />
             </div>
@@ -1036,7 +1069,7 @@ function ProfileSheet({
                 min={0}
                 className="w-28 shrink-0"
                 value={maxTokens}
-                onChange={(e) => setField({ maxTokens: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { maxTokens: e.target.value } })}
                 placeholder="0"
               />
             </div>
@@ -1047,7 +1080,7 @@ function ProfileSheet({
               </div>
               <Select
                 value={format === "openai" ? maxTokensField : NONE}
-                onValueChange={(v) => setField({ maxTokensField: v })}
+                onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { maxTokensField: v } })}
                 disabled={format !== "openai"}
               >
                 <SelectTrigger className="w-56 shrink-0">
@@ -1074,7 +1107,10 @@ function ProfileSheet({
                   )}
                 </p>
               </div>
-              <Select value={thinkingType} onValueChange={(v) => setField({ thinkingType: v })}>
+              <Select
+                value={thinkingType}
+                onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { thinkingType: v } })}
+              >
                 <SelectTrigger className="w-32 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
@@ -1096,7 +1132,10 @@ function ProfileSheet({
                   )}
                 </p>
               </div>
-              <Select value={effort} onValueChange={(v) => setField({ effort: v })}>
+              <Select
+                value={effort}
+                onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { effort: v } })}
+              >
                 <SelectTrigger className="w-32 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
@@ -1111,7 +1150,10 @@ function ProfileSheet({
             </div>
           </div>
 
-          <ProfileRetryFields value={retry} onChange={(r) => setField({ retry: r })} />
+          <ProfileRetryFields
+            value={retry}
+            onChange={(r) => dispatch({ type: "formFieldChanged", patch: { retry: r } })}
+          />
         </div>
 
         <div className="flex gap-2 border-t px-4 py-3">
