@@ -15,14 +15,14 @@ type chatGPTTokenStub struct{}
 
 func (chatGPTTokenStub) BearerToken(context.Context) (string, error) { return "oauth-token", nil }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+type chatGPTRoundTripFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+func (f chatGPTRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestChatGPTPlanTransportUsesOAuthAndRequiredRequestOptions(t *testing.T) {
 	transport := chatGPTPlanTransport{
 		tokens: chatGPTTokenStub{},
-		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		base: chatGPTRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if got := req.Header.Get("Authorization"); got != "Bearer oauth-token" {
 				t.Errorf("authorization = %q", got)
 			}
@@ -49,7 +49,7 @@ func TestChatGPTPlanTransportUsesOAuthAndRequiredRequestOptions(t *testing.T) {
 }
 
 func TestChatGPTPlanTransportRejectsOtherDestinations(t *testing.T) {
-	transport := chatGPTPlanTransport{base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	transport := chatGPTPlanTransport{base: chatGPTRoundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Fatal("request reached network")
 		return nil, nil
 	}), tokens: chatGPTTokenStub{}}
@@ -67,7 +67,7 @@ func TestChatGPTPlanProviderCombinesOAuthWithExtraBody(t *testing.T) {
 	cfg.ChatGPTToken = chatGPTTokenStub{}
 	cfg.ExtraBody = `{"access_programs":{"cyber":"daybreak_blue"}}`
 	called := false
-	cfg.HTTPTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	cfg.HTTPTransport = chatGPTRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		called = true
 		if got := req.Header.Get("Authorization"); got != "Bearer oauth-token" {
 			t.Errorf("authorization = %q", got)
